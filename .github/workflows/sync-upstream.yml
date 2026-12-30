@@ -3,7 +3,7 @@ name: Sync Upstream and Build
 # Every few hours, look for the newest upstream commit that built successfully
 # (Build Nightly or Build Release in minh-ton/reynard-browser). If it isn't merged yet,
 # merge it into this branch, push, and build + publish a custom IPA from the result.
-# Merge conflicts or upstream workflow changes open an issue instead of guessing.
+# This fork keeps its own .github folder. Merge conflicts elsewhere open an issue instead of guessing.
 
 on:
   schedule:
@@ -68,7 +68,6 @@ jobs:
         env:
           UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
           FORCE_BUILD: ${{ inputs.force_build || false }}
-          HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -100,8 +99,19 @@ jobs:
             exit 0
           fi
 
-          if ! git merge --no-edit -m "Merge upstream ${UPSTREAM_SHA:0:7}" "$UPSTREAM_SHA"; then
-            conflicts=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
+          git merge --no-ff --no-commit "$UPSTREAM_SHA" || true
+          git rev-parse --quiet --verify MERGE_HEAD
+
+          # .github stays this fork's own: upstream's workflow edits would conflict with it, and the
+          # default Actions token may not push them. The README is upstream's, with this fork's source.
+          git rm -rfq --ignore-unmatch .github
+          git checkout HEAD -- .github
+          git checkout "$UPSTREAM_SHA" -- README.md
+          sed -i -E "s#https://github\.com/$UPSTREAM_REPO/releases/[^&]*/source\.json#https://github.com/$REPO/releases/download/source/source.json#" README.md
+          git add README.md
+
+          conflicts=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
+          if [ -n "$conflicts" ]; then
             git merge --abort
             open_issue "Upstream merge needs attention" "Merging upstream commit https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_SHA into \`${GITHUB_REF_NAME}\` hit conflicts in:
 
@@ -110,14 +120,12 @@ jobs:
           Resolve the merge by hand and push; the next scheduled sync will build it."
             exit 1
           fi
+          git commit --quiet -m "Merge upstream ${UPSTREAM_SHA:0:7}"
 
-          if [ "$HAS_SYNC_TOKEN" != "true" ] && ! git diff --quiet HEAD^1 HEAD -- .github/workflows; then
-            git reset --quiet --hard HEAD^1
-            open_issue "Upstream merge needs attention" "Upstream commit https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_SHA changes files under \`.github/workflows\`. The default Actions token is not allowed to push workflow changes, so merge it by hand (or add a \`SYNC_TOKEN\` secret with the workflow scope)."
+          if ! git push origin "HEAD:${GITHUB_REF_NAME}"; then
+            open_issue "Upstream merge needs attention" "Upstream commit https://github.com/$UPSTREAM_REPO/commit/$UPSTREAM_SHA merged cleanly, but the result could not be pushed to \`${GITHUB_REF_NAME}\`. See the log of this run: $GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID"
             exit 1
           fi
-
-          git push origin "HEAD:${GITHUB_REF_NAME}"
           echo "build=true" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 

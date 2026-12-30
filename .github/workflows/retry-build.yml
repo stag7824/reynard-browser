@@ -36,7 +36,7 @@ jobs:
           failed=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
             --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .name]')
           echo "Failed jobs: $failed"
-          if echo "$failed" | grep -q "Build Standard"; then
+          if echo "$failed" | grep -qE "Compile Gecko|Package custom IPA"; then
             if gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --jq '.jobs[].id' \
               | xargs -I{} gh api "repos/$REPO/check-runs/{}/annotations" --jq '.[].message' 2>/dev/null \
               | grep -q "not acquired by Runner"; then

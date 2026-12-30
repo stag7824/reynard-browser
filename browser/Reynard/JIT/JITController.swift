@@ -13,6 +13,7 @@ final class JITController {
     static let shared = JITController()
     
     private let attachQueue = DispatchQueue(label: "com.minh-ton.Reynard.JITController.AttachQueue", qos: .userInitiated)
+    private let attachWorkQueue = DispatchQueue(label: "com.minh-ton.Reynard.JITController.AttachWorkQueue", qos: .userInitiated, attributes: .concurrent)
     private let watchdogQueue = DispatchQueue(label: "com.minh-ton.Reynard.JITController.WatchdogQueue", qos: .userInitiated)
     private var attachedPIDs: Set<Int32> = []
     private var preflightWatchdogs: [Int32: DispatchWorkItem] = [:]
@@ -29,25 +30,7 @@ final class JITController {
         getEntitlementValue("com.apple.private.security.no-sandbox")
     }
     
-    @objc private func startBackgroundAudio() {
-        guard !usePtraceJIT(),
-              Prefs.JITSettings.isJITEnabled,
-              hasTXMSupport(),
-              !hasHandledFailure else {
-            return
-        }
-        
-        BackgroundAudioManager.shared.start()
-    }
-    
     func start() {
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(startBackgroundAudio),
-            name: UIApplication.didFinishLaunchingNotification,
-            object: nil
-        )
-        
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleApplicationDidBecomeActive),
@@ -61,17 +44,15 @@ final class JITController {
             name: .geckoRuntimeChildProcessDidStart,
             object: nil
         )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleJITDisconnectNotification(_:)),
-            name: .jitEndpointMonitorDidFail,
-            object: nil
-        )
         
         guard usePtraceJIT() || !isDDIMissing() else {
             hasHandledFailure = true
             presentMissingDDIFailureScreen()
             return
+        }
+        
+        if #available(iOS 17.4, *), !usePtraceJIT(), Prefs.JITSettings.isJITEnabled {
+            attachWorkQueue.async { JITEnabler.shared.prewarm() }
         }
     }
     
@@ -174,20 +155,24 @@ final class JITController {
             }
             self.attachedPIDs.insert(pid)
             self.schedulePreflightWatchdog(for: pid)
-            self.attachToProcess(pid: pid)
+            self.attachWorkQueue.async { self.attachToProcess(pid: pid) }
         }
     }
     
     private func attachToProcess(pid: Int32) {
         do {
             try JITEnabler.shared.enableJIT(forPID: pid, hasTXMSupport: hasTXMSupport())
-            cancelPreflightWatchdog(for: pid)
-            ReportJITStatusForChild(pid, true, newJITRuntimeInfo())
+            attachQueue.sync {
+                cancelPreflightWatchdog(for: pid)
+                ReportJITStatusForChild(pid, !isJITLessModeActive, newJITRuntimeInfo())
+            }
         } catch {
             let nsError = error as NSError
-            cancelPreflightWatchdog(for: pid)
-            ReportJITStatusForChild(pid, false, newJITRuntimeInfo())
-            handleJITFailure(error: nsError)
+            attachQueue.sync {
+                cancelPreflightWatchdog(for: pid)
+                ReportJITStatusForChild(pid, false, newJITRuntimeInfo())
+                handleJITFailure(error: nsError)
+            }
         }
     }
     
@@ -343,7 +328,6 @@ final class JITController {
         }
         
         DispatchQueue.main.async {
-            BackgroundAudioManager.shared.stop()
             NotificationCenter.default.post(name: .jitlessModeDidActivate, object: nil)
         }
     }
@@ -374,25 +358,5 @@ final class JITController {
         }
         
         childProcessDidStart(pid: pidNumber.int32Value, processType: processType)
-    }
-    
-    @objc private func handleJITDisconnectNotification(_ notification: Notification) {
-        guard Prefs.JITSettings.isJITEnabled, !isJITLessModeActive else {
-            return
-        }
-        
-        if let pid = (notification.userInfo?["pid"] as? NSNumber)?.int32Value, pid > 0 {
-            ReportJITStatusForChild(pid, false, newJITRuntimeInfo())
-        }
-        
-        activateJITLessMode()
-        DispatchQueue.main.async {
-            guard !self.hasHandledFailure else {
-                return
-            }
-            
-            self.hasHandledFailure = true
-            self.presentEnablementFailureScreen(error: NSError(domain: "Reynard.JIT", code: Int(ETIMEDOUT), userInfo: nil), showsErrorDetails: false)
-        }
     }
 }

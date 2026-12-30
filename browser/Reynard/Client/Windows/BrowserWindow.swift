@@ -37,6 +37,7 @@ final class BrowserWindow {
     
     func sceneDidBecomeActive() {
         rootViewController.screenOrientationController.start()
+        WebNotificationController.shared.start()
         browser.sessionManager.applicationDidBecomeActive()
         browser.tabManager.applicationDidBecomeActive()
     }
@@ -54,11 +55,11 @@ final class BrowserWindow {
         rootViewController.screenOrientationController.screenOrientationChanged(to: interfaceOrientation)
     }
     
-    func openExternalURL(_ url: URL) {
+    func openExternalInput(_ input: String) {
         DispatchQueue.main.async { [self] in
             rootViewController.loadViewIfNeeded()
             rootViewController.sidebarCoordinator.loadContentIfNeeded()
-            rootViewController.sidebarCoordinator.openExternalURL(url)
+            rootViewController.sidebarCoordinator.openExternalInput(input)
         }
     }
 }

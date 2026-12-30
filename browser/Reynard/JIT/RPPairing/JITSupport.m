@@ -11,12 +11,7 @@
 #import "IdeviceFFI.h"
 
 #include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <sys/select.h>
 #include <sys/socket.h>
-#include <netinet/tcp.h>
-#include <unistd.h>
 
 static const uint16_t rppairingPort = 49152;
 
@@ -26,10 +21,6 @@ struct DeviceProvider {
     HeartbeatClientHandle *heartbeatClient;
     BOOL heartbeatRunning;
 };
-
-static dispatch_source_t endpointMonitorTimer = nil;
-static NSUInteger endpointMonitorCursor = 0;
-static BOOL endpointFailureLatched = NO;
 
 dispatch_queue_t debugServiceQueue(void) {
     static dispatch_queue_t queue;
@@ -45,15 +36,6 @@ dispatch_queue_t debugSessionStateQueue(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         queue = dispatch_queue_create("com.minh-ton.Reynard.JITSupport.DebugSessionStateQueue", DISPATCH_QUEUE_SERIAL);
-    });
-    return queue;
-}
-
-static dispatch_queue_t endpointMonitorQueue(void) {
-    static dispatch_queue_t queue;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        queue = dispatch_queue_create("com.minh-ton.Reynard.JITSupport.EndpointMonitorQueue", DISPATCH_QUEUE_SERIAL);
     });
     return queue;
 }
@@ -146,7 +128,7 @@ BOOL sendDebugCommand(DebugProxyHandle *debugProxy, NSString *commandString, NSS
     debugserver_command_free(command);
     
     if (ffiError) {
-        if (error) *error = MakeError(DebugCommandSendFailed);
+        if (error) *error = MakeFFIError(DebugCommandSendFailed, ffiError);
         
         idevice_error_free(ffiError);
         if (response) idevice_string_free(response);
@@ -166,87 +148,34 @@ static BOOL forwardSignalStop(DebugProxyHandle *debugProxy, NSString *signal, NS
 }
 
 static BOOL writeRegisterValue(DebugProxyHandle *debugProxy, NSString *registerName, uint64_t value, NSString *threadID, NSError **error) {
-    NSString *response = nil;
     NSString *command = [NSString stringWithFormat:@"P%@=%@;thread:%@;", registerName, encodeLittleEndianHex64(value), threadID];
-    
-    if (!sendDebugCommand(debugProxy, command, &response, error)) return NO;
-    if (response.length > 0 && ![response isEqualToString:@"OK"]) {
-        if (error) *error = MakeError(UnexpectedRegisterWriteResponse);
-        return NO;
-    }
-    
-    return YES;
+    return sendDebugCommand(debugProxy, command, NULL, error);
 }
 
-BOOL configureNoAckMode(DebugProxyHandle *debugProxy, NSString **responseOut, NSError **error) {
+NSString *configureNoAckMode(DebugProxyHandle *debugProxy) {
     for (NSUInteger ackCount = 0; ackCount < 2; ackCount++) {
         IdeviceFfiError *ffiError = debug_proxy_send_ack(debugProxy);
-        if (!ffiError) continue;
-        
-        if (error) *error = MakeError(NoAckConfigureFailed);
-        idevice_error_free(ffiError);
-        return NO;
+        if (ffiError) idevice_error_free(ffiError);
     }
     
     NSString *response = nil;
-    if (!sendDebugCommand(debugProxy, @"QStartNoAckMode", &response, error)) return NO;
-    if (response.length > 0 && ![response isEqualToString:@"OK"]) {
-        if (error) *error = MakeError(UnexpectedNoAckResponse);
-        return NO;
-    }
-    
+    sendDebugCommand(debugProxy, @"QStartNoAckMode", &response, NULL);
     debug_proxy_set_ack_mode(debugProxy, 0);
-    if (responseOut) {
-        *responseOut = response;
-    }
-    return YES;
+    return response;
 }
 
-BOOL connectDebugSession(DeviceProvider *provider, DebugSession *session, NSString *targetAddress, NSError **error) {
-    IdeviceFfiError *ffiError = NULL;
-    
-    NSString *resolvedPairingFilePath = pairingFilePath();
-    RpPairingFileHandle *rpPairingFile = NULL;
-    ffiError = rp_pairing_file_read(resolvedPairingFilePath.fileSystemRepresentation, &rpPairingFile);
+BOOL connectDebugSession(DeviceProvider *provider, DebugSession *session, NSError **error) {
+    IdeviceFfiError *ffiError = remote_server_connect_rsd(provider->adapter, provider->handshake, &session->remoteServer);
     if (ffiError) {
-        if (error) *error = MakeError(PairingFileReadFailed);
-        idevice_error_free(ffiError);
-        return NO;
-    }
-    
-    struct sockaddr_in address;
-    memset(&address, 0, sizeof(address));
-    address.sin_family = AF_INET;
-    address.sin_port = htons(rppairingPort);
-    inet_pton(AF_INET, targetAddress.UTF8String, &address.sin_addr);
-    
-    ffiError = tunnel_create_rppairing(
-                                       (const struct sockaddr *)&address,
-                                       (socklen_t)sizeof(address),
-                                       "ReynardDebug",
-                                       rpPairingFile,
-                                       NULL, NULL,
-                                       &session->adapter, &session->handshake
-                                       );
-    rp_pairing_file_free(rpPairingFile);
-    
-    if (ffiError) {
-        if (error) *error = MakeError(TunnelCreateFailed);
-        idevice_error_free(ffiError);
-        return NO;
-    }
-    
-    ffiError = remote_server_connect_rsd(session->adapter, session->handshake, &session->remoteServer);
-    if (ffiError) {
-        if (error) *error = MakeError(RemoteServerConnectFailed);
+        if (error) *error = MakeFFIError(RemoteServerConnectFailed, ffiError);
         idevice_error_free(ffiError);
         freeDebugSession(session);
         return NO;
     }
     
-    ffiError = debug_proxy_connect_rsd(session->adapter, session->handshake, &session->debugProxy);
+    ffiError = debug_proxy_connect_rsd(provider->adapter, provider->handshake, &session->debugProxy);
     if (ffiError) {
-        if (error) *error = MakeError(DebugProxyConnectFailed);
+        if (error) *error = MakeFFIError(DebugProxyConnectFailed, ffiError);
         idevice_error_free(ffiError);
         freeDebugSession(session);
         return NO;
@@ -256,26 +185,39 @@ BOOL connectDebugSession(DeviceProvider *provider, DebugSession *session, NSStri
 }
 
 static BOOL prepareMemoryRegion(DebugProxyHandle *debugProxy, uint64_t startAddress, uint64_t regionSize, NSError **error) {
-    uint64_t size = regionSize == 0 ? 0x4000 : regionSize;
+    uint64_t endAddress = startAddress + (regionSize == 0 ? 0x4000 : regionSize);
+    uint64_t batchSize = 128 * 0x4000;
     
-    for (uint64_t currentAddress = startAddress; currentAddress < startAddress + size; currentAddress += 0x4000) {
-        NSString *existingByte = nil;
-        NSString *readCommand = [NSString stringWithFormat:@"m%llx,1", currentAddress];
-        if (!sendDebugCommand(debugProxy, readCommand, &existingByte, error)) return NO;
+    for (uint64_t batchAddress = startAddress; batchAddress < endAddress; batchAddress += batchSize) {
+        NSMutableData *packets = [NSMutableData data];
+        NSUInteger packetCount = 0;
         
-        if (!existingByte || existingByte.length < 2) {
-            if (error && !*error)
-                *error = MakeError(MemoryPrepareReadFailed);
+        for (uint64_t currentAddress = batchAddress; currentAddress < MIN(endAddress, batchAddress + batchSize); currentAddress += 0x4000) {
+            NSString *command = [NSString stringWithFormat:@"M%09llx,1:69", currentAddress];
+            uint8_t checksum = 0;
+            for (NSUInteger index = 0; index < command.length; index++) checksum += [command characterAtIndex:index];
+            
+            [packets appendData:[[NSString stringWithFormat:@"$%@#%02x", command, checksum] dataUsingEncoding:NSASCIIStringEncoding]];
+            packetCount++;
+        }
+        
+        IdeviceFfiError *ffiError = debug_proxy_send_raw(debugProxy, packets.bytes, packets.length);
+        if (ffiError) {
+            if (error) *error = MakeFFIError(DebugCommandSendFailed, ffiError);
+            idevice_error_free(ffiError);
             return NO;
         }
         
-        NSString *command = [NSString stringWithFormat:@"M%llx,1:%@", currentAddress, [existingByte substringToIndex:2]];
-        NSString *response = nil;
-        
-        if (!sendDebugCommand(debugProxy, command, &response, error)) return NO;
-        if (response.length > 0 && ![response isEqualToString:@"OK"]) {
-            if (error) *error = MakeError(UnexpectedPrepareRegionResponse);
-            return NO;
+        for (NSUInteger index = 0; index < packetCount; index++) {
+            char *response = NULL;
+            ffiError = debug_proxy_read_response(debugProxy, &response);
+            if (response) idevice_string_free(response);
+            
+            if (ffiError) {
+                if (error) *error = MakeFFIError(DebugCommandSendFailed, ffiError);
+                idevice_error_free(ffiError);
+                return NO;
+            }
         }
     }
     
@@ -328,14 +270,11 @@ void runDebugService(int32_t pid, DebugSession *session) {
             
             NSString *threadID = packetField(stopResponse, @"thread");
             NSString *pcField = packetField(stopResponse, @"20");
-            NSString *x0Field = packetField(stopResponse, @"00");
-            NSString *x1Field = packetField(stopResponse, @"01");
             NSString *x16Field = packetField(stopResponse, @"10");
+            if (!threadID || !pcField || !x16Field) continue;
             
             uint64_t pc = parseLittleEndianHex64(pcField);
-            uint64_t x0 = x0Field ? parseLittleEndianHex64(x0Field) : 0;
-            uint64_t x1 = x1Field ? parseLittleEndianHex64(x1Field) : 0;
-            uint64_t x16 = x16Field ? parseLittleEndianHex64(x16Field) : 0;
+            uint64_t x16 = parseLittleEndianHex64(x16Field);
             
             NSString *instructionResponse = nil;
             NSString *readInstruction = [NSString stringWithFormat:@"m%llx,4", pc];
@@ -351,26 +290,21 @@ void runDebugService(int32_t pid, DebugSession *session) {
             }
             
             uint16_t breakpointImmediate = (instruction >> 5) & 0xffff;
+            if (breakpointImmediate != 0xf00d) continue;
             
-            if (breakpointImmediate == 0xf00d) {
-                if (!x0Field || !x1Field || !x16Field) break;
-                if (x16 != 1) continue;
-                
-                if (x0 == 0 && x1 == 0) {
-                    if (!writeRegisterValue(session->debugProxy, @"20", pc + 4, threadID, &commandError)) break;
-                    continue;
-                }
-                
-                if (x0 == 0) break;
-                
-                if (!prepareMemoryRegion(session->debugProxy, x0, x1, &commandError)) break;
-                if (!writeRegisterValue(session->debugProxy, @"00", x0, threadID, &commandError)) break;
-                
-                // jump over breakpoint
-                if (!writeRegisterValue(session->debugProxy, @"20", pc + 4, threadID, &commandError)) break;
-            } else {
-                continue;
-            }
+            NSString *x0Field = packetField(stopResponse, @"00");
+            NSString *x1Field = packetField(stopResponse, @"01");
+            if (!x0Field || !x1Field) continue;
+            
+            uint64_t x0 = parseLittleEndianHex64(x0Field);
+            uint64_t x1 = parseLittleEndianHex64(x1Field);
+            
+            // jump over breakpoint
+            if (!writeRegisterValue(session->debugProxy, @"20", pc + 4, threadID, &commandError)) break;
+            if (x16 != 1 || x0 == 0) continue;
+            
+            if (!prepareMemoryRegion(session->debugProxy, x0, x1, &commandError)) break;
+            if (!writeRegisterValue(session->debugProxy, @"00", x0, threadID, &commandError)) break;
         }
     }
     
@@ -379,7 +313,6 @@ void runDebugService(int32_t pid, DebugSession *session) {
     }
     
     unregisterDebugSessionPID(pid);
-    unregisterJITEndpointForPID(pid);
     freeDebugSession(session);
     free(session);
 }
@@ -393,7 +326,7 @@ DeviceProvider *createDeviceProvider(NSString *pairingFilePath, NSString *target
     RpPairingFileHandle *rpPairingFile = NULL;
     IdeviceFfiError *ffiError = rp_pairing_file_read(pairingFilePath.fileSystemRepresentation, &rpPairingFile);
     if (ffiError) {
-        if (error) *error = MakeError(PairingFileReadFailed);
+        if (error) *error = MakeFFIError(PairingFileReadFailed, ffiError);
         idevice_error_free(ffiError);
         return NULL;
     }
@@ -414,16 +347,18 @@ DeviceProvider *createDeviceProvider(NSString *pairingFilePath, NSString *target
     ffiError = tunnel_create_rppairing((const struct sockaddr *)&address, (socklen_t)sizeof(address), "Reynard", rpPairingFile, NULL, NULL, &adapter, &handshake);
     rp_pairing_file_free(rpPairingFile);
     
-    if (ffiError) {
-        if (error) *error = MakeError(TunnelCreateFailed);
-        idevice_error_free(ffiError);
+    if (ffiError || !adapter || !handshake) {
+        if (error) *error = MakeFFIError(TunnelCreateFailed, ffiError);
+        if (ffiError) idevice_error_free(ffiError);
+        if (handshake) rsd_handshake_free(handshake);
+        if (adapter) adapter_free(adapter);
         return NULL;
     }
     
     HeartbeatClientHandle *heartbeatClient = NULL;
     ffiError = heartbeat_connect_rsd(adapter, handshake, &heartbeatClient);
     if (ffiError) {
-        if (error) *error = MakeError(HeartbeatConnectFailed);
+        if (error) *error = MakeFFIError(HeartbeatConnectFailed, ffiError);
         idevice_error_free(ffiError);
         rsd_handshake_free(handshake);
         adapter_free(adapter);
@@ -433,6 +368,7 @@ DeviceProvider *createDeviceProvider(NSString *pairingFilePath, NSString *target
     uint64_t nextInterval = 0;
     ffiError = heartbeat_get_marco(heartbeatClient, 2, &nextInterval);
     if (!ffiError) ffiError = heartbeat_send_polo(heartbeatClient);
+    if (ffiError) idevice_error_free(ffiError);
     
     DeviceProvider *provider = calloc(1, sizeof(*provider));
     if (!provider) {
@@ -456,8 +392,6 @@ DeviceProvider *createDeviceProvider(NSString *pairingFilePath, NSString *target
 void freeDebugSession(DebugSession *session) {
     if (session->debugProxy) { debug_proxy_free(session->debugProxy); session->debugProxy = NULL; }
     if (session->remoteServer) { remote_server_free(session->remoteServer); session->remoteServer = NULL; }
-    if (session->handshake) { rsd_handshake_free(session->handshake); session->handshake = NULL; }
-    if (session->adapter) { adapter_free(session->adapter); session->adapter = NULL; }
 }
 
 void freeDeviceProvider(DeviceProvider *provider) {
@@ -487,14 +421,14 @@ static BOOL isLegacyDDIMounted(DeviceProvider *provider, BOOL *mountedOut, NSErr
     size_t deviceCount = 0;
     IdeviceFfiError *ffiError = image_mounter_connect_rsd(provider->adapter, provider->handshake, &mounterClient);
     if (ffiError) {
-        if (error) *error = MakeError(ImageMounterConnectFailed);
+        if (error) *error = MakeFFIError(ImageMounterConnectFailed, ffiError);
         idevice_error_free(ffiError);
         return NO;
     }
     
     ffiError = image_mounter_copy_devices(mounterClient, &devices, &deviceCount);
     if (ffiError) {
-        if (error) *error = MakeError(DDIMountStateQueryFailed);
+        if (error) *error = MakeFFIError(DDIMountStateQueryFailed, ffiError);
         idevice_error_free(ffiError);
         image_mounter_free(mounterClient);
         return NO;
@@ -540,13 +474,13 @@ static BOOL mountPersonalizedDDI(DeviceProvider *provider, NSURL *ddiDirectory, 
     
     IdeviceFfiError *ffiError = lockdownd_connect_rsd(provider->adapter, provider->handshake, &lockdownClient);
     if (ffiError) {
-        if (error) *error = MakeError(LockdowndConnectFailed);
+        if (error) *error = MakeFFIError(LockdowndConnectFailed, ffiError);
         goto cleanup;
     }
     
     ffiError = lockdownd_get_value(lockdownClient, "UniqueChipID", NULL, &chipIDNode);
     if (ffiError) {
-        if (error) *error = MakeError(UniqueChipIDReadFailed);
+        if (error) *error = MakeFFIError(UniqueChipIDReadFailed, ffiError);
         goto cleanup;
     }
     
@@ -558,13 +492,13 @@ static BOOL mountPersonalizedDDI(DeviceProvider *provider, NSURL *ddiDirectory, 
     
     ffiError = image_mounter_connect_rsd(provider->adapter, provider->handshake, &mounterClient);
     if (ffiError) {
-        if (error) *error = MakeError(ImageMounterConnectFailed);
+        if (error) *error = MakeFFIError(ImageMounterConnectFailed, ffiError);
         goto cleanup;
     }
     
     ffiError = image_mounter_mount_personalized_rsd(mounterClient, provider->adapter, provider->handshake, imageData.bytes, imageData.length, trustCacheData.bytes, trustCacheData.length, manifestData.bytes, manifestData.length, NULL, uniqueChipID);
     if (ffiError) {
-        if (error) *error = MakeError(ModernDDIMountFailed);
+        if (error) *error = MakeFFIError(ModernDDIMountFailed, ffiError);
         goto cleanup;
     }
     
@@ -610,7 +544,7 @@ BOOL ensureDDIMounted(DeviceProvider *provider, NSError **error) {
             goto cleanup;
         }
     } else if (!cryptexQuerySucceeded) {
-        if (error) *error = queryError ? MakeError(DDIMountStateQueryFailed) : legacyError;
+        if (error) *error = queryError ? MakeFFIError(DDIMountStateQueryFailed, queryError) : legacyError;
         goto cleanup;
     }
     
@@ -624,7 +558,7 @@ BOOL ensureDDIMounted(DeviceProvider *provider, NSError **error) {
     
     IdeviceFfiError *ffiError = cryptex1_assets_load(ddiDirectory.fileSystemRepresentation, &assets);
     if (ffiError) {
-        if (error) *error = MakeError(DDIFileReadFailed);
+        if (error) *error = MakeFFIError(DDIFileReadFailed, ffiError);
         idevice_error_free(ffiError);
         goto cleanup;
     }
@@ -636,7 +570,7 @@ BOOL ensureDDIMounted(DeviceProvider *provider, NSError **error) {
     
     ffiError = cryptexd_install_ddi(provider->adapter, provider->handshake, assets, NULL);
     if (ffiError) {
-        if (error) *error = MakeError(ModernDDIMountFailed);
+        if (error) *error = MakeFFIError(ModernDDIMountFailed, ffiError);
         idevice_error_free(ffiError);
         goto cleanup;
     }
@@ -648,237 +582,4 @@ cleanup:
     if (installedCryptex) cryptexd_free_installed_cryptex(installedCryptex);
     if (assets) cryptex1_assets_free(assets);
     return success;
-}
-
-// MARK: Endpoint Connectivity Monitoring
-
-static NSMutableDictionary<NSNumber *, NSDictionary<NSString *, id> *> *monitoredEndpointsByPID(void) {
-    static NSMutableDictionary<NSNumber *, NSDictionary<NSString *, id> *> *endpoints;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        endpoints = [NSMutableDictionary dictionary];
-    });
-    return endpoints;
-}
-
-static NSMutableDictionary<NSString *, NSNumber *> *endpointFailureCounts(void) {
-    static NSMutableDictionary<NSString *, NSNumber *> *failureCounts;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        failureCounts = [NSMutableDictionary dictionary];
-    });
-    return failureCounts;
-}
-
-static void stopEndpointMonitorLocked(void) {
-    if (!endpointMonitorTimer) return;
-    dispatch_source_cancel(endpointMonitorTimer);
-    endpointMonitorTimer = nil;
-}
-
-static BOOL probeTCPEndpoint(NSString *targetAddress, uint16_t port, NSTimeInterval timeoutSeconds, int *errorCodeOut) {
-    if (errorCodeOut) *errorCodeOut = 0;
-    
-    int socketFD = socket(AF_INET, SOCK_STREAM, 0);
-    if (socketFD < 0) {
-        if (errorCodeOut) *errorCodeOut = errno;
-        return NO;
-    }
-    
-    int noSigPipe = 1;
-    setsockopt(socketFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
-    
-    int noDelay = 1;
-    setsockopt(socketFD, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
-    
-    int flags = fcntl(socketFD, F_GETFL, 0);
-    if (flags < 0 || fcntl(socketFD, F_SETFL, flags | O_NONBLOCK) < 0) {
-        close(socketFD);
-        if (errorCodeOut) *errorCodeOut = errno;
-        return NO;
-    }
-    
-    struct sockaddr_in address;
-    memset(&address, 0, sizeof(address));
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    
-    if (inet_pton(AF_INET, targetAddress.UTF8String, &address.sin_addr) != 1) {
-        close(socketFD);
-        if (errorCodeOut) *errorCodeOut = EINVAL;
-        return NO;
-    }
-    
-    int connectResult = connect(socketFD, (const struct sockaddr *)&address, sizeof(address));
-    if (connectResult == 0) {
-        close(socketFD);
-        return YES;
-    }
-    
-    if (errno != EINPROGRESS) {
-        if (errorCodeOut) *errorCodeOut = errno;
-        close(socketFD);
-        return NO;
-    }
-    
-    struct timeval timeoutValue;
-    timeoutValue.tv_sec = (time_t)timeoutSeconds;
-    timeoutValue.tv_usec = (suseconds_t)((timeoutSeconds - timeoutValue.tv_sec) * 1000000.0);
-    
-    fd_set writeSet;
-    FD_ZERO(&writeSet);
-    FD_SET(socketFD, &writeSet);
-    
-    int selectResult = select(socketFD + 1, NULL, &writeSet, NULL, &timeoutValue);
-    if (selectResult <= 0) {
-        if (errorCodeOut) *errorCodeOut = (selectResult == 0 ? ETIMEDOUT : errno);
-        close(socketFD);
-        return NO;
-    }
-    
-    int socketError = 0;
-    socklen_t socketErrorLength = sizeof(socketError);
-    if (getsockopt(socketFD, SOL_SOCKET, SO_ERROR, &socketError, &socketErrorLength) != 0) {
-        if (errorCodeOut) *errorCodeOut = errno;
-        close(socketFD);
-        return NO;
-    }
-    
-    close(socketFD);
-    
-    if (socketError != 0 && errorCodeOut) *errorCodeOut = socketError;
-    return socketError == 0;
-}
-
-static NSDictionary<NSString *, id> *endpointEntryForKey(NSString *endpointKey, NSNumber **pidOut) {
-    __block NSDictionary<NSString *, id> *matchedEntry = nil;
-    __block NSNumber *matchedPID = nil;
-    
-    [monitoredEndpointsByPID()
-     enumerateKeysAndObjectsUsingBlock:^(NSNumber * _Nonnull pid, NSDictionary<NSString *, id> * _Nonnull entry, BOOL * _Nonnull stop) {
-        NSString *candidateKey = entry[@"key"];
-        if (![candidateKey isEqualToString:endpointKey]) return;
-        matchedEntry = entry;
-        matchedPID = pid;
-        *stop = YES;
-    }];
-    
-    if (pidOut) *pidOut = matchedPID;
-    return matchedEntry;
-}
-
-static void postEndpointConnectivityFailure(NSNumber *pid, NSString *targetAddress, NSNumber *portNumber, NSError *error) {
-    NSMutableDictionary *userInfo = [NSMutableDictionary dictionaryWithCapacity:4];
-    if (pid) userInfo[@"pid"] = pid;
-    if (targetAddress) userInfo[@"address"] = targetAddress;
-    if (portNumber) userInfo[@"port"] = portNumber;
-    if (error) userInfo[@"error"] = error;
-    
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"JIT.EndpointMonitorDidFail" object:nil userInfo:userInfo];
-    });
-}
-
-static void performEndpointMonitorTick(void) {
-    NSDictionary<NSNumber *, NSDictionary<NSString *, id> *> *entriesByPID = monitoredEndpointsByPID();
-    if (entriesByPID.count == 0) {
-        [endpointFailureCounts() removeAllObjects];
-        endpointMonitorCursor = 0;
-        stopEndpointMonitorLocked();
-        return;
-    }
-    
-    NSMutableOrderedSet<NSString *> *uniqueEndpointKeys = [NSMutableOrderedSet orderedSet];
-    for (NSDictionary<NSString *, id> *entry in entriesByPID.allValues) {
-        NSString *endpointKey = entry[@"key"];
-        if (endpointKey.length > 0) [uniqueEndpointKeys addObject:endpointKey];
-    }
-    
-    if (uniqueEndpointKeys.count == 0) return;
-    if (endpointMonitorCursor >= uniqueEndpointKeys.count) endpointMonitorCursor = 0;
-    
-    NSString *endpointKey = uniqueEndpointKeys[endpointMonitorCursor];
-    endpointMonitorCursor = (endpointMonitorCursor + 1) % uniqueEndpointKeys.count;
-    
-    NSNumber *samplePID = nil;
-    NSDictionary<NSString *, id> *endpointEntry = endpointEntryForKey(endpointKey, &samplePID);
-    NSString *targetAddress = endpointEntry[@"address"];
-    NSNumber *portNumber = endpointEntry[@"port"];
-    
-    if (targetAddress.length == 0 || !portNumber) return;
-    
-    uint16_t port = (uint16_t)portNumber.unsignedShortValue;
-    BOOL endpointHealthy = probeTCPEndpoint(targetAddress, port, 0.35, NULL);
-    
-    if (endpointHealthy) {
-        [endpointFailureCounts() removeObjectForKey:endpointKey];
-        return;
-    }
-    
-    NSMutableDictionary<NSString *, NSNumber *> *failureCounts = endpointFailureCounts();
-    NSUInteger failureCount = [failureCounts[endpointKey] unsignedIntegerValue] + 1;
-    failureCounts[endpointKey] = @(failureCount);
-    
-    if (failureCount < 2) return;
-    
-    endpointFailureLatched = YES;
-    stopEndpointMonitorLocked();
-    
-    NSError *connectivityError = MakeError(EndpointConnectivityLost);
-    postEndpointConnectivityFailure(samplePID, targetAddress, portNumber, connectivityError);
-}
-
-static void startEndpointMonitorLocked(void) {
-    if (endpointMonitorTimer || endpointFailureLatched) return;
-    
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, endpointMonitorQueue());
-    if (!timer) return;
-    
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), (uint64_t)NSEC_PER_SEC, NSEC_PER_MSEC * 100);
-    dispatch_source_set_event_handler(timer, ^{
-        performEndpointMonitorTick();
-    });
-    
-    endpointMonitorTimer = timer;
-    dispatch_resume(timer);
-}
-
-void registerJITEndpointForPID(int32_t pid, NSString *targetAddress, uint16_t port) {
-    if (pid <= 0 || targetAddress.length == 0 || port == 0) return;
-    
-    dispatch_async(endpointMonitorQueue(), ^{
-        NSString *endpointKey = [NSString stringWithFormat:@"%@:%u", targetAddress, port];
-        monitoredEndpointsByPID()[@(pid)] = @{
-            @"key": endpointKey,
-            @"address": [targetAddress copy],
-            @"port": @(port),
-        };
-        
-        [endpointFailureCounts() removeObjectForKey:endpointKey];
-        startEndpointMonitorLocked();
-    });
-}
-
-void unregisterJITEndpointForPID(int32_t pid) {
-    if (pid <= 0) return;
-    
-    dispatch_async(endpointMonitorQueue(), ^{
-        [monitoredEndpointsByPID() removeObjectForKey:@(pid)];
-        
-        if (monitoredEndpointsByPID().count == 0) {
-            [endpointFailureCounts() removeAllObjects];
-            endpointMonitorCursor = 0;
-            stopEndpointMonitorLocked();
-        }
-    });
-}
-
-void resetJITEndpointMonitor(void) {
-    dispatch_sync(endpointMonitorQueue(), ^{
-        [monitoredEndpointsByPID() removeAllObjects];
-        [endpointFailureCounts() removeAllObjects];
-        endpointMonitorCursor = 0;
-        endpointFailureLatched = NO;
-        stopEndpointMonitorLocked();
-    });
 }

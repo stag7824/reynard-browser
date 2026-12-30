@@ -121,6 +121,7 @@ final class BrowserPreferences {
             key("SitePermissionSettings", "defaultCameraPermission"): SitePermissionAction.askToAllow.rawValue,
             key("SitePermissionSettings", "defaultMicrophonePermission"): SitePermissionAction.askToAllow.rawValue,
             key("SitePermissionSettings", "defaultLocationPermission"): SitePermissionAction.askToAllow.rawValue,
+            key("SitePermissionSettings", "defaultNotificationPermission"): SitePermissionAction.askToAllow.rawValue,
             key("SitePermissionSettings", "defaultPersistentStoragePermission"): SitePermissionAction.askToAllow.rawValue,
             key("SitePermissionSettings", "defaultCrossOriginStorageAccessPermission"): SitePermissionAction.askToAllow.rawValue,
             key("SitePermissionSettings", "defaultLocalDeviceAccessPermission"): SitePermissionAction.askToAllow.rawValue,
@@ -752,6 +753,23 @@ final class BrowserPreferences {
             }
         }
         
+        static var wallpaperUsesLightForeground: Bool? {
+            get {
+                switch prefs.integer(forSetting: "HomepageSettings", key: "wallpaperForeground") {
+                case 1:
+                    return true
+                case 2:
+                    return false
+                default:
+                    return nil
+                }
+            }
+            set {
+                let rawValue = newValue.map { $0 ? 1 : 2 } ?? 0
+                prefs.set(rawValue, forSetting: "HomepageSettings", key: "wallpaperForeground")
+            }
+        }
+        
         static var donationRecommendationShowTime: Date {
             get {
                 return Date(timeIntervalSince1970: prefs.double(forSetting: "HomepageSettings", key: "donationRecommendationShowTime"))
@@ -826,6 +844,20 @@ final class BrowserPreferences {
             }
             set {
                 prefs.set(newValue.rawValue, forSetting: "SitePermissionSettings", key: "defaultLocationPermission")
+            }
+        }
+        
+        static var defaultNotificationPermission: SitePermissionAction {
+            get {
+                let rawValue = prefs.string(forSetting: "SitePermissionSettings", key: "defaultNotificationPermission")
+                guard let rawValue,
+                      let action = SitePermissionAction(rawValue: rawValue) else {
+                    return .askToAllow
+                }
+                return action
+            }
+            set {
+                prefs.set(newValue.rawValue, forSetting: "SitePermissionSettings", key: "defaultNotificationPermission")
             }
         }
         

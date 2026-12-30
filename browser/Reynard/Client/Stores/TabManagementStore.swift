@@ -7,6 +7,7 @@
 
 import Foundation
 import GeckoView
+import ImageIO
 import SQLite3
 import UIKit
 
@@ -34,7 +35,6 @@ final class TabManagementStore {
         let createdAt: Date?
         let openerTabID: UUID?
         let tabSessionState: String?
-        let thumbnail: UIImage?
         let isMuted: Bool
         let isPrivate: Bool
     }
@@ -80,10 +80,33 @@ final class TabManagementStore {
     private let fileManager: FileManager
     private let storage: StorageURLs
     private let stateQueue = DispatchQueue(label: "com.minh-ton.Reynard.TabManagementStore.Queue", qos: .userInitiated)
+    private let thumbnailQueue = DispatchQueue(label: "com.minh-ton.Reynard.TabManagementStore.ThumbnailQueue")
     private var database: OpaquePointer?
     private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     
-    private let recentlyClosedTabLimit = 20
+    private let recentlyClosedTabLimit = 200
+    private var cachedRecentlyClosedTabs: [RecentlyClosedTabSnapshot]?
+    
+    private static let astcThumbnailProperties: [CFString: Any]? = {
+        typealias GetBoolAnswer = @convention(c) (CFString) -> Bool
+        let defaultHandle = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let useLZFSEKey = dlsym(defaultHandle, "kCGImagePropertyASTCUseLZFSE")?.assumingMemoryBound(to: CFString.self).pointee,
+              let getBoolAnswer = dlsym(defaultHandle, "MGGetBoolAnswer") else {
+            return nil
+        }
+        
+        // MobileGestalt key for ASTC support.
+        guard unsafeBitCast(getBoolAnswer, to: GetBoolAnswer.self)("ji56BO1mUeT7Qg9RO7Er9w" as CFString) else {
+            return nil
+        }
+        
+        return [
+            kCGImagePropertyEncoder: kCGImagePropertyASTCEncoder,
+            kCGImagePropertyASTCBlockSize: 0x44,
+            useLZFSEKey: true,
+        ]
+    }()
+    private static let thumbnailFileExtension = astcThumbnailProperties == nil ? "png" : "ktx"
     
     // MARK: - Lifecycle
     
@@ -103,12 +126,12 @@ final class TabManagementStore {
             thumbnailCacheDirectoryURL: directoryURL.appendingPathComponent("ThumbCache", isDirectory: true)
         )
         
-        stateQueue.sync {
-            prepareStorageLocked()
-            openDatabaseLocked()
-            configureDatabaseLocked()
-            createSchemaLocked()
-            ensureStateRowLocked()
+        stateQueue.async {
+            self.prepareStorageLocked()
+            self.openDatabaseLocked()
+            self.configureDatabaseLocked()
+            self.createSchemaLocked()
+            self.ensureStateRowLocked()
         }
     }
     
@@ -146,20 +169,50 @@ final class TabManagementStore {
         }
     }
     
-    func removeWindows(notMatchingSceneIDs sceneIDs: Set<String>) {
+    func mergeAllWindows() {
+        stateQueue.async {
+            let windows = self.fetchWindowsLocked()
+            guard let firstWindow = windows.first,
+                  self.executeLocked("BEGIN IMMEDIATE TRANSACTION;") else {
+                return
+            }
+            
+            for window in windows.dropFirst() {
+                guard self.moveTabsLocked(fromWindow: window.id, toWindow: firstWindow.id, isPrivate: false),
+                      self.moveTabsLocked(fromWindow: window.id, toWindow: firstWindow.id, isPrivate: true),
+                      self.deleteWindowLocked(window.id) else {
+                    _ = self.executeLocked("ROLLBACK TRANSACTION;")
+                    return
+                }
+            }
+            
+            guard self.linkWindowLocked(firstWindow.id, toSceneID: nil),
+                  self.executeLocked("COMMIT TRANSACTION;") else {
+                _ = self.executeLocked("ROLLBACK TRANSACTION;")
+                return
+            }
+        }
+    }
+    
+    func removeWindows(notMatchingSceneIDs sceneIDs: Set<String>, supportsMultipleScenes: Bool) {
         stateQueue.async {
             defer {
-                self.pruneThumbCacheLocked(validTabIDs: self.fetchTabIDsLocked())
+                let validTabIDs = self.fetchTabIDsLocked()
+                self.thumbnailQueue.async {
+                    self.pruneThumbCache(validTabIDs: validTabIDs)
+                }
             }
             
             let windows = self.fetchWindowsLocked()
-            var closedWindows = windows.filter { window in
+            let closedWindows = windows.filter { window in
                 window.sceneID.map { !sceneIDs.contains($0) } ?? false
             }
             
-            if closedWindows.count == windows.count,
-               let lastWindow = closedWindows.popLast() {
-                _ = self.linkWindowLocked(lastWindow.id, toSceneID: nil)
+            if windows.count == 1,
+               closedWindows.count == 1,
+               !supportsMultipleScenes || sceneIDs.count <= 1 {
+                _ = self.linkWindowLocked(closedWindows[0].id, toSceneID: sceneIDs.first)
+                return
             }
             
             guard !closedWindows.isEmpty else {
@@ -171,14 +224,22 @@ final class TabManagementStore {
             }
             
             var privateTabIDs: [UUID] = []
+            var closedTabs: [RecentlyClosedTabSnapshot] = []
             for window in closedWindows {
                 for tab in self.fetchTabsLocked(windowID: window.id, isPrivate: false) {
-                    if let url = URLUtils.restorableURL(from: tab.url) {
-                        _ = self.insertRecentlyClosedTabLocked(
-                            id: tab.id,
-                            title: tab.title,
-                            url: url,
-                            tabSessionState: tab.tabSessionState
+                    guard let url = URLUtils.restorableURL(from: tab.url) else {
+                        continue
+                    }
+                    
+                    let didInsertTab = self.insertRecentlyClosedTabLocked(
+                        id: tab.id,
+                        title: tab.title,
+                        url: url,
+                        tabSessionState: tab.tabSessionState
+                    )
+                    if didInsertTab {
+                        closedTabs.append(
+                            RecentlyClosedTabSnapshot(id: tab.id, title: tab.title, url: url, tabSessionState: tab.tabSessionState)
                         )
                     }
                 }
@@ -200,8 +261,8 @@ final class TabManagementStore {
                 (expiredTabIDs + privateTabIDs).forEach { tabID in
                     NavigationHistoryStore.shared.removeThumbnails(for: tabID)
                 }
+                self.addRecentlyClosedTabs(closedTabs)
             }
-            self.postRecentlyClosedTabsDidChange()
         }
     }
     
@@ -236,10 +297,11 @@ final class TabManagementStore {
                 url: $0.url,
                 createdAt: $0.createdAt,
                 openerTabID: $0.state.openerTabID,
-                tabSessionState: $0.state.tabSessionState?.serializedString(),
+                tabSessionState: nil,
                 isMuted: $0.isMuted
             )
         }
+        let regularSessionStates = regularTabs.map { tab in tab.state.tabSessionState.map { GeckoSessionState(copying: $0) } }
         let persistedPrivateTabs = privateTabs.map {
             PersistedTab(
                 id: $0.id,
@@ -253,6 +315,18 @@ final class TabManagementStore {
         }
         
         stateQueue.async {
+            let persistedRegularTabs = zip(persistedRegularTabs, regularSessionStates).map { tab, sessionState in
+                PersistedTab(
+                    id: tab.id,
+                    title: tab.title,
+                    url: tab.url,
+                    createdAt: tab.createdAt,
+                    openerTabID: tab.openerTabID,
+                    tabSessionState: sessionState?.serializedString(),
+                    isMuted: tab.isMuted
+                )
+            }
+            
             guard self.executeLocked("BEGIN IMMEDIATE TRANSACTION;") else {
                 return
             }
@@ -293,8 +367,8 @@ final class TabManagementStore {
         }
     }
     
-    func persistThumbnail(_ image: UIImage?, for tabID: UUID) {
-        stateQueue.async {
+    func persistThumbnail(_ image: UIImage?, for tabID: UUID, storedThumbnailHandler: @escaping (UIImage?) -> Void) {
+        thumbnailQueue.async {
             let fileURL = self.thumbnailFileURL(for: tabID)
             
             guard let image else {
@@ -304,21 +378,44 @@ final class TabManagementStore {
                 return
             }
             
-            guard let data = image.pngData() else {
+            guard let cgImage = image.cgImage else {
                 return
             }
             
-            try? data.write(to: fileURL, options: .atomic)
+            let didWrite = self.writeThumbnail(cgImage, to: fileURL)
+            guard Self.astcThumbnailProperties != nil else {
+                return
+            }
+            
+            let storedThumbnail = didWrite ? self.readThumbnail(at: fileURL) : nil
+            DispatchQueue.main.async {
+                storedThumbnailHandler(storedThumbnail)
+            }
+        }
+    }
+    
+    func loadThumbnail(for tabID: UUID, completion: @escaping (UIImage?) -> Void) {
+        thumbnailQueue.async {
+            let thumbnail = self.readThumbnail(at: self.thumbnailFileURL(for: tabID))
+            DispatchQueue.main.async {
+                completion(thumbnail)
+            }
+        }
+    }
+    
+    func thumbnail(for tabID: UUID) -> UIImage? {
+        return thumbnailQueue.sync {
+            readThumbnail(at: thumbnailFileURL(for: tabID))
         }
     }
     
     func recentlyClosedTabs(limit: Int) -> [RecentlyClosedTabSnapshot] {
-        stateQueue.sync {
-            fetchRecentlyClosedTabsLocked(limit: limit)
-        }
+        return Array(loadedRecentlyClosedTabs().prefix(limit))
     }
     
     func saveRecentlyClosedTab(id: UUID, title: String, url: String?, tabSessionState: String?) {
+        addRecentlyClosedTabs([RecentlyClosedTabSnapshot(id: id, title: title, url: url, tabSessionState: tabSessionState)])
+        
         stateQueue.async {
             guard self.executeLocked("BEGIN IMMEDIATE TRANSACTION;") else {
                 return
@@ -349,12 +446,11 @@ final class TabManagementStore {
                     NavigationHistoryStore.shared.removeThumbnails(for: tabID)
                 }
             }
-            self.postRecentlyClosedTabsDidChange()
         }
     }
     
     func takeRecentlyClosedTab(id: UUID) -> RecentlyClosedTabSnapshot? {
-        stateQueue.sync {
+        let snapshot: RecentlyClosedTabSnapshot? = stateQueue.sync {
             guard self.executeLocked("BEGIN IMMEDIATE TRANSACTION;") else {
                 return nil
             }
@@ -370,9 +466,14 @@ final class TabManagementStore {
                 return nil
             }
             
-            self.postRecentlyClosedTabsDidChange()
             return snapshot
         }
+        
+        if snapshot != nil {
+            removeCachedRecentlyClosedTabs { $0.id == id }
+        }
+        
+        return snapshot
     }
     
     @discardableResult
@@ -400,8 +501,8 @@ final class TabManagementStore {
             return false
         }
         
+        removeCachedRecentlyClosedTabs { $0.id == id }
         NavigationHistoryStore.shared.removeThumbnails(for: id)
-        postRecentlyClosedTabsDidChange()
         return true
     }
     
@@ -430,17 +531,44 @@ final class TabManagementStore {
             return false
         }
         
+        removeCachedRecentlyClosedTabs { _ in true }
         tabIDs.forEach { tabID in
             NavigationHistoryStore.shared.removeThumbnails(for: tabID)
         }
-        postRecentlyClosedTabsDidChange()
         return true
     }
     
-    private func postRecentlyClosedTabsDidChange() {
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(name: .recentlyClosedTabsDidChange, object: self)
+    private func loadedRecentlyClosedTabs() -> [RecentlyClosedTabSnapshot] {
+        if let cachedRecentlyClosedTabs {
+            return cachedRecentlyClosedTabs
         }
+        
+        let tabs = stateQueue.sync {
+            fetchRecentlyClosedTabsLocked(limit: recentlyClosedTabLimit)
+        }
+        
+        cachedRecentlyClosedTabs = tabs
+        return tabs
+    }
+    
+    private func addRecentlyClosedTabs(_ closedTabs: [RecentlyClosedTabSnapshot]) {
+        guard !closedTabs.isEmpty else {
+            return
+        }
+        
+        var tabs = loadedRecentlyClosedTabs()
+        let storedTabIDs = Set(tabs.map(\.id))
+        for tab in closedTabs where !storedTabIDs.contains(tab.id) {
+            tabs.insert(tab, at: 0)
+        }
+        
+        cachedRecentlyClosedTabs = Array(tabs.prefix(recentlyClosedTabLimit))
+        NotificationCenter.default.post(name: .recentlyClosedTabsDidChange, object: self)
+    }
+    
+    private func removeCachedRecentlyClosedTabs(where shouldRemove: (RecentlyClosedTabSnapshot) -> Bool) {
+        cachedRecentlyClosedTabs?.removeAll(where: shouldRemove)
+        NotificationCenter.default.post(name: .recentlyClosedTabsDidChange, object: self)
     }
     
     // MARK: - Storage
@@ -817,7 +945,6 @@ final class TabManagementStore {
                     createdAt: optionalDate(from: statement, at: 3),
                     openerTabID: optionalString(from: statement, at: 6).flatMap { UUID(uuidString: $0) },
                     tabSessionState: optionalString(from: statement, at: 4),
-                    thumbnail: loadThumbnailLocked(for: id),
                     isMuted: sqlite3_column_int64(statement, 5) != 0,
                     isPrivate: isPrivate
                 )
@@ -992,6 +1119,28 @@ final class TabManagementStore {
         return true
     }
     
+    private func moveTabsLocked(fromWindow sourceWindowID: UUID, toWindow targetWindowID: UUID, isPrivate: Bool) -> Bool {
+        guard let statement = prepareStatementLocked(
+            """
+            UPDATE tabs
+            SET window_id = ?1,
+                position = position + (SELECT IFNULL(MAX(position) + 1, 0) FROM tabs WHERE window_id = ?1 AND is_private = ?3)
+            WHERE window_id = ?2 AND is_private = ?3;
+            """
+        ) else {
+            return false
+        }
+        
+        defer {
+            sqlite3_finalize(statement)
+        }
+        
+        bind(targetWindowID.uuidString, to: statement, at: 1)
+        bind(sourceWindowID.uuidString, to: statement, at: 2)
+        sqlite3_bind_int64(statement, 3, isPrivate ? 1 : 0)
+        return sqlite3_step(statement) == SQLITE_DONE
+    }
+    
     private func insertRecentlyClosedTabLocked(
         id: UUID,
         title: String,
@@ -1082,15 +1231,41 @@ final class TabManagementStore {
     
     // MARK: - Thumbnails
     
-    private func loadThumbnailLocked(for tabID: UUID) -> UIImage? {
-        guard let data = try? Data(contentsOf: thumbnailFileURL(for: tabID)) else {
+    private func writeThumbnail(_ image: CGImage, to url: URL) -> Bool {
+        let type = Self.astcThumbnailProperties == nil ? "public.png" : "org.khronos.ktx"
+        let properties = Self.astcThumbnailProperties ?? [
+            kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGCompressionFilter: 0],
+        ]
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil) else {
+            return false
+        }
+        
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        return CGImageDestinationFinalize(destination)
+    }
+    
+    private func readThumbnail(at url: URL) -> UIImage? {
+        let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, options) else {
             return nil
         }
         
-        return UIImage(data: data)
+        let thumbnail = UIImage(cgImage: image)
+        guard Self.astcThumbnailProperties == nil else {
+            return thumbnail
+        }
+        
+        if #available(iOS 15.0, *) {
+            return thumbnail.preparingForDisplay() ?? thumbnail
+        }
+        
+        return UIGraphicsImageRenderer(size: thumbnail.size, format: thumbnail.imageRendererFormat).image { _ in
+            thumbnail.draw(at: .zero)
+        }
     }
     
-    private func pruneThumbCacheLocked(validTabIDs: Set<UUID>) {
+    private func pruneThumbCache(validTabIDs: Set<UUID>) {
         guard let fileURLs = try? fileManager.contentsOfDirectory(
             at: storage.thumbnailCacheDirectoryURL,
             includingPropertiesForKeys: nil,
@@ -1100,7 +1275,9 @@ final class TabManagementStore {
         }
         
         for fileURL in fileURLs {
-            guard let tabID = UUID(uuidString: fileURL.deletingPathExtension().lastPathComponent),
+            let isCurrentFormat = fileURL.pathExtension == Self.thumbnailFileExtension
+            guard isCurrentFormat,
+                  let tabID = UUID(uuidString: fileURL.deletingPathExtension().lastPathComponent),
                   validTabIDs.contains(tabID) else {
                 try? fileManager.removeItem(at: fileURL)
                 continue
@@ -1111,7 +1288,7 @@ final class TabManagementStore {
     private func thumbnailFileURL(for tabID: UUID) -> URL {
         return storage.thumbnailCacheDirectoryURL
             .appendingPathComponent(tabID.uuidString, isDirectory: false)
-            .appendingPathExtension("png")
+            .appendingPathExtension(Self.thumbnailFileExtension)
     }
     
     // MARK: - SQLite

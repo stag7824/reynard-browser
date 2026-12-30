@@ -65,7 +65,7 @@ final class ToolbarButtonMenus {
             let title = item.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let hasTitle = !title.isEmpty && title != item.url
             let actionTitle: String
-            if #available(iOS 15.0, *) {
+            if #available(iOS 16.0, *) {
                 actionTitle = hasTitle ? title : url
             } else {
                 actionTitle = url
@@ -74,7 +74,7 @@ final class ToolbarButtonMenus {
             let action = UIAction(title: actionTitle) { [onSelect, direction] _ in
                 onSelect(direction, index)
             }
-            if #available(iOS 15.0, *) {
+            if #available(iOS 16.0, *) {
                 action.subtitle = url
             }
             return action
@@ -127,15 +127,11 @@ final class ToolbarButtonMenus {
         }
         
         private func makeAction(for item: TabManagementStore.RecentlyClosedTabSnapshot) -> UIAction {
-            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let actionTitle = title.isEmpty
-            ? NSLocalizedString("Untitled", comment: "")
-            : title
-            let action = UIAction(title: actionTitle) { [onSelect] _ in
+            let action = UIAction(title: URLUtils.titleDisplayString(for: item.title, url: item.url)) { [onSelect] _ in
                 onSelect(item.id)
             }
             
-            if #available(iOS 15.0, *),
+            if #available(iOS 16.0, *),
                let value = item.url?.trimmingCharacters(in: .whitespacesAndNewlines),
                !value.isEmpty {
                 action.subtitle = displayURL(for: value)

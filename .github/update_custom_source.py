@@ -26,7 +26,7 @@ def parse_tag(tag: str) -> tuple[str, str] | None:
 def main() -> None:
     releases_path, output_path = Path(sys.argv[1]), Path(sys.argv[2])
     repo = os.environ.get("REPO", "")
-    template = json.loads(Path(__file__).with_name("source.json").read_text(encoding="utf-8"))
+    template = json.loads((Path(__file__).parent / "workflows/scripts/source.json").read_text(encoding="utf-8"))
 
     releases = [json.loads(line) for line in releases_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     releases.sort(key=lambda release: release.get("created_at", ""), reverse=True)
