@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 typedef struct DeviceProvider DeviceProvider;
 
 typedef struct {
+    DeviceProvider *_Nullable provider;
     RemoteServerHandle *remoteServer;
     DebugProxyHandle *debugProxy;
 } DebugSession;
@@ -23,6 +24,9 @@ dispatch_queue_t debugSessionStateQueue(void);
 NSMutableSet<NSNumber *> *activeDebugSessionPIDs(void);
 NSMutableSet<NSNumber *> *detachRequestedDebugSessionPIDs(void);
 
+DeviceProvider *_Nullable createLockdownDeviceProvider(
+                                                       NSString *pairingFilePath,
+                                                       NSError *_Nullable *_Nullable error);
 DeviceProvider *_Nullable createDeviceProvider(
                                                NSString *pairingFilePath, NSString *targetAddress,
                                                NSError *_Nullable *_Nullable error);
@@ -40,6 +44,7 @@ BOOL detachDebuggerSession(DebugProxyHandle *debugProxy, int32_t pid);
 void runDebugService(int32_t pid, DebugSession *session);
 
 void freeDebugSession(DebugSession *session);
-void freeDeviceProvider(DeviceProvider *_Nullable provider);
+void retainDeviceProvider(DeviceProvider *provider);
+void releaseDeviceProvider(DeviceProvider *_Nullable provider);
 
 NS_ASSUME_NONNULL_END

@@ -102,13 +102,10 @@ jobs:
           git merge --no-ff --no-commit "$UPSTREAM_SHA" || true
           git rev-parse --quiet --verify MERGE_HEAD
 
-          # .github stays this fork's own: upstream's workflow edits would conflict with it, and the
-          # default Actions token may not push them. The README is upstream's, with this fork's source.
+          # .github (workflows and this fork's README) stays this fork's own: upstream's workflow edits
+          # would conflict with it, and the default Actions token may not push them.
           git rm -rfq --ignore-unmatch .github
           git checkout HEAD -- .github
-          git checkout "$UPSTREAM_SHA" -- README.md
-          sed -i -E "s#https://github\.com/$UPSTREAM_REPO/releases/[^&]*/source\.json#https://github.com/$REPO/releases/download/source/source.json#" README.md
-          git add README.md
 
           conflicts=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
           if [ -n "$conflicts" ]; then

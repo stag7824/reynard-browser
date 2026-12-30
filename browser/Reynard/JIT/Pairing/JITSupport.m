@@ -11,15 +11,21 @@
 #import "IdeviceFFI.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
+static const uint16_t lockdowndPort = 62078;
 static const uint16_t rppairingPort = 49152;
 
 struct DeviceProvider {
     AdapterHandle *adapter;
     RsdHandshakeHandle *handshake;
     HeartbeatClientHandle *heartbeatClient;
-    BOOL heartbeatRunning;
+    atomic_int referenceCount;
 };
 
 dispatch_queue_t debugServiceQueue(void) {
@@ -90,31 +96,32 @@ static BOOL shouldDetachDebugSessionPID(int32_t pid) {
 
 static void startHeartbeat(DeviceProvider *provider) {
     dispatch_queue_t heartbeatQueue = dispatch_queue_create("com.minh-ton.Reynard.JITSupport.ProviderHeartbeatQueue",DISPATCH_QUEUE_SERIAL);
-    provider->heartbeatRunning = YES;
+    retainDeviceProvider(provider);
     
     dispatch_async(heartbeatQueue, ^{
-        uint64_t currentInterval = 2;
-        while (provider->heartbeatRunning) {
+        uint64_t currentInterval = 15;
+        while (atomic_load(&provider->referenceCount) > 1) {
             uint64_t newInterval = 0;
             IdeviceFfiError *ffiError = heartbeat_get_marco(provider->heartbeatClient, currentInterval, &newInterval);
-            
-            if (!provider->heartbeatRunning) break;
             
             if (ffiError) {
                 idevice_error_free(ffiError);
                 break;
             }
             
+            currentInterval = newInterval + 5;
             ffiError = heartbeat_send_polo(provider->heartbeatClient);
             if (ffiError) {
                 idevice_error_free(ffiError);
                 break;
             }
         }
+        
+        releaseDeviceProvider(provider);
     });
 }
 
-// MARK: RPPairing JIT enablement on 17.4+
+// MARK: JIT enablement on 17.4+
 
 BOOL sendDebugCommand(DebugProxyHandle *debugProxy, NSString *commandString, NSString **responseOut, NSError **error) {
     DebugserverCommandHandle *command = debugserver_command_new(commandString.UTF8String, NULL, 0);
@@ -165,6 +172,9 @@ NSString *configureNoAckMode(DebugProxyHandle *debugProxy) {
 }
 
 BOOL connectDebugSession(DeviceProvider *provider, DebugSession *session, NSError **error) {
+    retainDeviceProvider(provider);
+    session->provider = provider;
+    
     IdeviceFfiError *ffiError = remote_server_connect_rsd(provider->adapter, provider->handshake, &session->remoteServer);
     if (ffiError) {
         if (error) *error = MakeFFIError(RemoteServerConnectFailed, ffiError);
@@ -317,6 +327,167 @@ void runDebugService(int32_t pid, DebugSession *session) {
     free(session);
 }
 
+static DeviceProvider *createDeviceProviderForTunnel(AdapterHandle *adapter, RsdHandshakeHandle *handshake, HeartbeatClientHandle *heartbeatClient, NSError **error) {
+    DeviceProvider *provider = calloc(1, sizeof(*provider));
+    if (!provider) {
+        heartbeat_client_free(heartbeatClient);
+        rsd_handshake_free(handshake);
+        adapter_free(adapter);
+        if (error) *error = MakeError(DeviceProviderAllocationFailed);
+        return NULL;
+    }
+    
+    provider->adapter = adapter;
+    provider->handshake = handshake;
+    provider->heartbeatClient = heartbeatClient;
+    atomic_init(&provider->referenceCount, 1);
+    
+    startHeartbeat(provider);
+    
+    return provider;
+}
+
+static IdeviceHandle *connectToLocalPort(uint16_t port, NSError **error) {
+    unsigned int loopbackIndex = if_nametoindex("lo0");
+    struct sockaddr_in6 address = {0};
+    address.sin6_len = sizeof(address);
+    address.sin6_family = AF_INET6;
+    address.sin6_port = htons(port);
+    address.sin6_scope_id = loopbackIndex;
+    
+    inet_pton(AF_INET6, "fe80:ff00::1", &address.sin6_addr);
+    
+    int enabled = 1;
+    int socketDescriptor = socket(AF_INET6, SOCK_STREAM, 0);
+    BOOL connected = socketDescriptor >= 0
+    && setsockopt(socketDescriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) == 0
+    && setsockopt(socketDescriptor, IPPROTO_IPV6, IPV6_BOUND_IF, &loopbackIndex, sizeof(loopbackIndex)) == 0
+    && connect(socketDescriptor, (const struct sockaddr *)&address, sizeof(address)) == 0;
+    
+    if (!connected) {
+        logger([NSString stringWithFormat:@"Failed to connect to local port %u: %s", port, strerror(errno)]);
+        if (socketDescriptor >= 0) close(socketDescriptor);
+        if (error) *error = MakeError(LocalPortConnectFailed);
+        return NULL;
+    }
+    
+    IdeviceHandle *device = NULL;
+    IdeviceFfiError *ffiError = idevice_from_fd(socketDescriptor, "Reynard", &device);
+    close(socketDescriptor);
+    if (ffiError) {
+        if (error) *error = MakeFFIError(LocalPortConnectFailed, ffiError);
+        idevice_error_free(ffiError);
+        return NULL;
+    }
+    
+    return device;
+}
+
+static IdeviceHandle *connectLockdownService(const char *serviceName, IdevicePairingFile *pairingFile, NSError **error) {
+    IdeviceHandle *device = connectToLocalPort(lockdowndPort, error);
+    if (!device) return NULL;
+    
+    uint16_t port = 0;
+    bool ssl = false;
+    LockdowndClientHandle *lockdownClient = NULL;
+    IdeviceFfiError *ffiError = lockdownd_new(device, &lockdownClient);
+    if (!ffiError) ffiError = lockdownd_start_session(lockdownClient, pairingFile);
+    if (!ffiError) ffiError = lockdownd_start_service(lockdownClient, serviceName, &port, &ssl);
+    if (lockdownClient) lockdownd_client_free(lockdownClient);
+    
+    if (ffiError) {
+        if (error) *error = MakeFFIError(LockdownServiceStartFailed, ffiError);
+        idevice_error_free(ffiError);
+        return NULL;
+    }
+    
+    IdeviceHandle *service = connectToLocalPort(port, error);
+    if (!service) return NULL;
+    
+    ffiError = ssl ? idevice_start_session(service, pairingFile, false) : NULL;
+    if (ffiError) {
+        if (error) *error = MakeFFIError(LockdownServiceStartFailed, ffiError);
+        idevice_error_free(ffiError);
+        idevice_free(service);
+        return NULL;
+    }
+    
+    return service;
+}
+
+static HeartbeatClientHandle *connectHeartbeat(IdevicePairingFile *pairingFile, NSError **error) {
+    IdeviceHandle *service = connectLockdownService("com.apple.mobile.heartbeat", pairingFile, error);
+    if (!service) return NULL;
+    
+    uint64_t nextInterval = 0;
+    HeartbeatClientHandle *heartbeatClient = NULL;
+    IdeviceFfiError *ffiError = heartbeat_new(service, &heartbeatClient);
+    if (!ffiError) ffiError = heartbeat_get_marco(heartbeatClient, 5, &nextInterval);
+    if (!ffiError) ffiError = heartbeat_send_polo(heartbeatClient);
+    
+    if (ffiError) {
+        if (error) *error = MakeFFIError(HeartbeatConnectFailed, ffiError);
+        idevice_error_free(ffiError);
+        if (heartbeatClient) heartbeat_client_free(heartbeatClient);
+        return NULL;
+    }
+    
+    return heartbeatClient;
+}
+
+static BOOL connectTunnel(IdevicePairingFile *pairingFile, AdapterHandle **adapter, RsdHandshakeHandle **handshake, NSError **error) {
+    IdeviceHandle *service = connectLockdownService("com.apple.internal.devicecompute.CoreDeviceProxy", pairingFile, error);
+    if (!service) return NO;
+    
+    uint16_t rsdPort = 0;
+    CoreDeviceProxyHandle *proxy = NULL;
+    ReadWriteOpaque *rsdStream = NULL;
+    
+    IdeviceFfiError *ffiError = core_device_proxy_new(service, &proxy);
+    if (!ffiError) ffiError = core_device_proxy_get_server_rsd_port(proxy, &rsdPort);
+    if (!ffiError) ffiError = core_device_proxy_create_tcp_adapter(proxy, adapter);
+    if (!ffiError) ffiError = adapter_connect(*adapter, rsdPort, &rsdStream);
+    if (!ffiError) ffiError = rsd_handshake_new(rsdStream, handshake);
+    
+    if (ffiError) {
+        if (error) *error = MakeFFIError(LockdownTunnelCreateFailed, ffiError);
+        idevice_error_free(ffiError);
+        if (*adapter) adapter_free(*adapter);
+        return NO;
+    }
+    
+    return YES;
+}
+
+DeviceProvider *createLockdownDeviceProvider(NSString *pairingFilePath, NSError **error) {
+    if (![[NSFileManager defaultManager] fileExistsAtPath:pairingFilePath]) {
+        if (error) *error = MakeError(PairingFileMissing);
+        return NULL;
+    }
+    
+    IdevicePairingFile *pairingFile = NULL;
+    IdeviceFfiError *ffiError = idevice_pairing_file_read(pairingFilePath.fileSystemRepresentation, &pairingFile);
+    if (ffiError) {
+        if (error) *error = MakeFFIError(PairingFileReadFailed, ffiError);
+        idevice_error_free(ffiError);
+        return NULL;
+    }
+    
+    AdapterHandle *adapter = NULL;
+    RsdHandshakeHandle *handshake = NULL;
+    
+    HeartbeatClientHandle *heartbeatClient = connectHeartbeat(pairingFile, error);
+    BOOL connected = heartbeatClient && connectTunnel(pairingFile, &adapter, &handshake, error);
+    idevice_pairing_file_free(pairingFile);
+    
+    if (!connected) {
+        if (heartbeatClient) heartbeat_client_free(heartbeatClient);
+        return NULL;
+    }
+    
+    return createDeviceProviderForTunnel(adapter, handshake, heartbeatClient, error);
+}
+
 DeviceProvider *createDeviceProvider(NSString *pairingFilePath, NSString *targetAddress, NSError **error) {
     if (![[NSFileManager defaultManager] fileExistsAtPath:pairingFilePath]) {
         if (error) *error = MakeError(PairingFileMissing);
@@ -370,33 +541,22 @@ DeviceProvider *createDeviceProvider(NSString *pairingFilePath, NSString *target
     if (!ffiError) ffiError = heartbeat_send_polo(heartbeatClient);
     if (ffiError) idevice_error_free(ffiError);
     
-    DeviceProvider *provider = calloc(1, sizeof(*provider));
-    if (!provider) {
-        heartbeat_client_free(heartbeatClient);
-        rsd_handshake_free(handshake);
-        adapter_free(adapter);
-        if (error) *error = MakeError(DeviceProviderAllocationFailed);
-        return NULL;
-    }
-    
-    provider->adapter = adapter;
-    provider->handshake = handshake;
-    provider->heartbeatClient = heartbeatClient;
-    provider->heartbeatRunning = NO;
-    
-    startHeartbeat(provider);
-    
-    return provider;
+    return createDeviceProviderForTunnel(adapter, handshake, heartbeatClient, error);
 }
 
 void freeDebugSession(DebugSession *session) {
     if (session->debugProxy) { debug_proxy_free(session->debugProxy); session->debugProxy = NULL; }
     if (session->remoteServer) { remote_server_free(session->remoteServer); session->remoteServer = NULL; }
+    if (session->provider) { releaseDeviceProvider(session->provider); session->provider = NULL; }
 }
 
-void freeDeviceProvider(DeviceProvider *provider) {
-    if (!provider) return;
-    provider->heartbeatRunning = NO;
+void retainDeviceProvider(DeviceProvider *provider) {
+    atomic_fetch_add(&provider->referenceCount, 1);
+}
+
+void releaseDeviceProvider(DeviceProvider *provider) {
+    if (!provider || atomic_fetch_sub(&provider->referenceCount, 1) > 1) return;
+    
     if (provider->heartbeatClient) { heartbeat_client_free(provider->heartbeatClient); provider->heartbeatClient = NULL; }
     if (provider->handshake) { rsd_handshake_free(provider->handshake); provider->handshake = NULL; }
     if (provider->adapter) { adapter_free(provider->adapter); provider->adapter = NULL; }
